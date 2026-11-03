@@ -150,6 +150,9 @@ private final class ConnectionStatsLabel: UILabel {
 // swiftlint:disable:next type_body_length
 public class CAFramebufferViewController: UIViewController, FramebufferViewController {
 	public weak var framebufferViewControllerDelegate: FramebufferViewControllerDelegate?
+	/// Receives the Paste key's images and its hold menu's Photos, Files and
+	/// Camera. Without it, an image on the clipboard pastes nothing.
+	public weak var framebufferViewControllerImageDelegate: FramebufferViewControllerImageDelegate?
 
 	public var logger: VNCLogger?
 	public var settings: VNCConnection.Settings?
@@ -688,27 +691,27 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 		)
 		appExposeButton.accessibilityIdentifier = "vnc.app-expose"
 
-		// Paste from clipboard
-		let pasteBtn = createToolbarButton(action: #selector(pasteFromClipboard), icon: "doc.on.clipboard", accessibilityLabel: "Paste from clipboard")
+		// Paste: one key. A tap pastes text or an image; holding it opens Paste
+		// image, Photos, Files and Camera (musa, 2026-11-03, V-BAR).
+		let pasteKey = makePasteKey()
 
 		// Disconnect
 		let disconnectBtn = createToolbarButton(action: #selector(disconnect), icon: "xmark.circle", accessibilityLabel: "Disconnect")
 		disconnectBtn.tintColor = .systemRed
 
-		// Row 1 = session commands, row 2 = keys and modifiers.
-		let commandButtons = [
-			cursorBtn, keyboardBtn, pasteBtn, missionControlButton,
-			appExposeButton, escBtn, tabBtn, disconnectBtn
+		let keys: [KeyboardToolbarSlot: UIView] = [
+			.cursor: cursorBtn, .keyboard: keyboardBtn, .paste: pasteKey,
+			.missionControl: missionControlButton, .appExpose: appExposeButton,
+			.escape: escBtn, .tab: tabBtn, .disconnect: disconnectBtn,
+			.left: leftBtn, .up: upBtn, .down: downBtn, .right: rightBtn,
+			.shift: shiftBtn, .control: controlBtn, .option: optionBtn, .command: commandBtn
 		]
-		let keyButtons = [
-			leftBtn, upBtn, downBtn, rightBtn,
-			shiftBtn, controlBtn, optionBtn, commandBtn
-		]
-		for button in commandButtons {
-			commandRow.addArrangedSubview(button)
-		}
-		for button in keyButtons {
-			keyRow.addArrangedSubview(button)
+		// Row 1 = session commands, row 2 = keys and modifiers (KeyboardToolbarLayout).
+		for (row, slots) in zip([commandRow, keyRow], KeyboardToolbarLayout.rows) {
+			for slot in slots {
+				guard let key = keys[slot] else { continue }
+				row.addArrangedSubview(key)
+			}
 		}
 
 		toolbarView.addSubview(toolbarStackView)
@@ -1226,47 +1229,172 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 		}
 	}
 
+	/// Command-V on a hardware keyboard. The toolbar tap goes through
+	/// `paste(itemProviders:)` instead, which iOS hands over without the Allow
+	/// Paste alert because the person tapped the system paste control.
 	@objc private func pasteFromClipboard() {
-		logger?.logDebug("[PASTE] button tapped, reading UIPasteboard…")
+		logger?.logDebug("[PASTE] Command-V, reading UIPasteboard…")
 		let pasteboard = UIPasteboard.general
 		let plan = ClipboardPastePlan.choose(string: pasteboard.string, hasImage: pasteboard.hasImages)
+		deliverPaste(plan) { Self.clipboardImageData(pasteboard) }
+	}
 
-		guard let delegate = framebufferViewControllerDelegate else {
-			logger?.logError("[PASTE] no delegate set — cannot forward paste")
-			return
+	/// The hold menu's "Paste image": the image, even with text beside it.
+	private func pasteClipboardImage() {
+		deliverPaste(.image) { Self.clipboardImageData(UIPasteboard.general) }
+	}
+
+	/// The Paste key (`UIPasteControl`) lands here with the clipboard's items.
+	public override func paste(itemProviders: [NSItemProvider]) {
+		Task { @MainActor [weak self] in
+			guard let self else { return }
+			var text: String?
+			var imageProvider: (provider: NSItemProvider, type: String)?
+			for provider in itemProviders {
+				let types = provider.registeredTypeIdentifiers
+				if text == nil, ClipboardImageType.hasPlainText(in: types) {
+					text = await Self.loadText(provider)
+				}
+				if imageProvider == nil, let type = ClipboardImageType.bestImageType(in: types) {
+					imageProvider = (provider, type)
+				}
+			}
+			let plan = ClipboardPastePlan.choose(string: text, hasImage: imageProvider != nil)
+			var imageData: Data?
+			if plan == .image, let imageProvider {
+				imageData = await Self.loadData(imageProvider.provider, type: imageProvider.type)
+			}
+			self.deliverPaste(plan) { imageData }
 		}
+	}
 
+	private func deliverPaste(_ plan: ClipboardPastePlan, imageData: () -> Data?) {
 		switch plan {
 		case .text(let text):
+			guard let delegate = framebufferViewControllerDelegate else {
+				logger?.logError("[PASTE] no delegate set — cannot forward paste")
+				return
+			}
 			logger?.logDebug("[PASTE] forwarding \(text.count) chars to delegate")
 			delegate.framebufferViewControllerDidRequestPaste(self, text: text)
 		case .image:
-			guard let imageData = Self.clipboardImageData(pasteboard) else {
-				logger?.logDebug("[PASTE] image flagged but unreadable — bailing")
+			guard let imageDelegate = framebufferViewControllerImageDelegate,
+				  let data = imageData(), !data.isEmpty else {
+				logger?.logDebug("[PASTE] image unreadable or no image delegate — bailing")
 				lightHaptic.impactOccurred()
 				return
 			}
-			logger?.logDebug("[PASTE] forwarding \(imageData.count)-byte image to delegate")
-			delegate.framebufferViewControllerDidRequestImagePaste(self, imageData: imageData)
+			logger?.logDebug("[PASTE] forwarding \(data.count)-byte image to delegate")
+			imageDelegate.framebufferViewController(self, didPasteImage: data)
 		case .nothing:
 			logger?.logDebug("[PASTE] empty/nil — bailing")
 			lightHaptic.impactOccurred()
 			return
 		}
-
 		mediumHaptic.impactOccurred()
 	}
 
 	/// The clipboard image as stored (PNG, JPEG, HEIC, TIFF) so nothing is
 	/// re-encoded twice; a `UIImage`-only item falls back to PNG.
 	private static func clipboardImageData(_ pasteboard: UIPasteboard) -> Data? {
-		let storedTypes = [UTType.png, .jpeg, .heic, .tiff].map(\.identifier)
-		for type in storedTypes {
+		for type in ClipboardImageType.preferred.map(\.identifier) {
 			if let data = pasteboard.data(forPasteboardType: type), !data.isEmpty {
 				return data
 			}
 		}
 		return pasteboard.image?.pngData()
+	}
+
+	private static func loadText(_ provider: NSItemProvider) async -> String? {
+		await withCheckedContinuation { continuation in
+			_ = provider.loadObject(ofClass: NSString.self) { object, _ in
+				continuation.resume(returning: (object as? NSString).map(String.init))
+			}
+		}
+	}
+
+	static func loadData(_ provider: NSItemProvider, type: String) async -> Data? {
+		await withCheckedContinuation { continuation in
+			_ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+				continuation.resume(returning: data)
+			}
+		}
+	}
+
+	/// The Paste key: a system `UIPasteControl` (no Allow Paste alert) in a
+	/// container whose context-menu interaction is the hold menu. A long press
+	/// cancels the control's touch, so holding never also pastes.
+	private func makePasteKey() -> UIView {
+		pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: Self.pasteTypeIdentifiers)
+		let container = UIView()
+		// No clipping or overlay: the system checks that a paste control is
+		// fully visible before it pastes.
+
+		let control: UIView
+		if #available(iOS 16.0, *) {
+			let configuration = UIPasteControl.Configuration()
+			configuration.displayMode = .iconOnly
+			configuration.cornerStyle = .fixed
+			configuration.cornerRadius = 6
+			configuration.baseBackgroundColor = UIColor.systemGray4
+			configuration.baseForegroundColor = UIColor.label
+			let pasteControl = UIPasteControl(configuration: configuration)
+			pasteControl.target = self
+			control = pasteControl
+		} else {
+			control = createToolbarButton(
+				action: #selector(pasteFromClipboard),
+				icon: "doc.on.clipboard",
+				accessibilityLabel: "Paste from clipboard"
+			)
+		}
+		control.accessibilityIdentifier = "vnc.paste"
+		control.accessibilityHint = "Hold for Paste image, Photos, Files and Camera"
+		control.translatesAutoresizingMaskIntoConstraints = false
+		container.addSubview(control)
+		NSLayoutConstraint.activate([
+			control.topAnchor.constraint(equalTo: container.topAnchor),
+			control.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+			control.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+			control.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+		])
+		container.addInteraction(UIContextMenuInteraction(delegate: self))
+		return container
+	}
+
+	private static let pasteTypeIdentifiers: [String] = [
+		UTType.image, .png, .jpeg, .heic, .tiff, .plainText, .utf8PlainText, .text
+	].map(\.identifier)
+
+	private func pasteHoldMenu() -> UIMenu {
+		let items = PasteHoldMenu.items(
+			clipboardHasImage: UIPasteboard.general.hasImages,
+			cameraAvailable: UIImagePickerController.isSourceTypeAvailable(.camera)
+		)
+		let actions = items.map { item in
+			var attributes: UIMenuElement.Attributes = []
+			if case .pasteImage(enabled: false) = item {
+				attributes.insert(.disabled)
+			}
+			return UIAction(
+				title: item.title,
+				image: UIImage(systemName: item.systemImage),
+				identifier: UIAction.Identifier(item.accessibilityIdentifier),
+				attributes: attributes
+			) { [weak self] _ in
+				self?.performPasteHoldMenuItem(item)
+			}
+		}
+		return UIMenu(children: actions)
+	}
+
+	private func performPasteHoldMenuItem(_ item: PasteHoldMenuItem) {
+		switch item {
+		case .pasteImage:
+			pasteClipboardImage()
+		case .source(let source):
+			presentImageSource(source)
+		}
 	}
 
 	@objc private func disconnect() {
@@ -2278,6 +2406,16 @@ private extension CAFramebufferViewController {
 	/// combos like Cmd+click feel intentional. Shift stays held.
 	func endPointerModifiersIfNeeded() {
 		releaseOneShotModifiers()
+	}
+}
+
+extension CAFramebufferViewController: UIContextMenuInteractionDelegate {
+	public func contextMenuInteraction(
+		_ interaction: UIContextMenuInteraction,
+		configurationForMenuAtLocation location: CGPoint
+	) -> UIContextMenuConfiguration? {
+		let menu = pasteHoldMenu()
+		return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
 	}
 }
 
