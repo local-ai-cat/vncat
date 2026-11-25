@@ -183,6 +183,12 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 			connectionStatsTopConstraint?.constant = connectionStatsTopInset
 		}
 	}
+	/// Asked when the framebuffer view changes size while connected (fold, unfold,
+	/// rotation, keyboard) with the zoom (relative to fit), the pan, the old and new
+	/// view sizes and the framebuffer size; returns the zoom and pan to use. The host
+	/// owns the rule. Without a handler both carry over and are only clamped.
+	public var viewportResizeHandler: ((_ zoom: CGFloat, _ pan: CGPoint, _ oldSize: CGSize,
+										_ newSize: CGSize, _ framebufferSize: CGSize) -> (zoom: CGFloat, pan: CGPoint))?
 
 	public private(set) var framebufferSize: CGSize = .zero
 
@@ -247,6 +253,8 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 	private var maxScale: CGFloat = 5.0
 	private var panOffset: CGPoint = .zero
 	private var isDragging = false
+	/// The framebuffer view's size at the previous layout, for `viewportResizeHandler`.
+	private var lastViewportLayoutSize: CGSize = .zero
 
 	// MARK: - Scale Ratio Cache
 	private var cachedScaleRatio: CGFloat = 1.0
@@ -458,6 +466,15 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 	public override func viewDidLayoutSubviews() {
 		super.viewDidLayoutSubviews()
 		invalidateScaleRatioCache()
+		let layoutSize = framebufferView?.bounds.size ?? .zero
+		if let viewportResizeHandler, layoutSize != lastViewportLayoutSize,
+		   lastViewportLayoutSize != .zero, framebufferSize != .zero {
+			let next = viewportResizeHandler(currentScale, panOffset, lastViewportLayoutSize,
+											 layoutSize, framebufferSize)
+			currentScale = max(minScale, min(maxScale, next.zoom))
+			panOffset = next.pan
+		}
+		lastViewportLayoutSize = layoutSize
 		clampPanOffset()
 		updateTransform()
 		layoutPictureInPictureDisplayLayer()
