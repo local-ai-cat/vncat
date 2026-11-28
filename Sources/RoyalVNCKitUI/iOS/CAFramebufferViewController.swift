@@ -1133,11 +1133,26 @@ public class CAFramebufferViewController: UIViewController, FramebufferViewContr
 	// MARK: - Toolbar Actions
 
 	@objc private func toggleKeyboard() {
-		if isKeyboardVisible {
+		toggleSoftwareKeyboard()
+	}
+
+	/// Shows the keyboard for the remote, or puts it away. Asks the field itself whether it is
+	/// editing, not `isKeyboardVisible`: that flag is rebuilt from the app-wide keyboard
+	/// notifications, which every other text field (the host app's chat box) and every split or
+	/// floating keyboard also send, so it could read "visible" while this field was not editing and
+	/// the button only resigned a field that had nothing to resign (musa on the open iPhone Duo,
+	/// 2026-11-28: "unable to access the keyboard"). The host's own bar calls this too.
+	public func toggleSoftwareKeyboard() {
+		if hiddenTextField.isFirstResponder {
 			hiddenTextField.resignFirstResponder()
 		} else {
 			hiddenTextField.becomeFirstResponder()
 		}
+	}
+
+	/// Whether the remote's keyboard field is editing (the host's keyboard button reads it).
+	public var isSoftwareKeyboardActive: Bool {
+		hiddenTextField?.isFirstResponder ?? false
 	}
 
 	@objc private func sendEscape() {
